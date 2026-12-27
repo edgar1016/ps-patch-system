@@ -64,7 +64,7 @@ struct patch_120hz_context
     bool isUCC(const uint32_t name);
     void apply_videoout_hooks();
     void apply_vdec2_hooks();
-    void upload_symbols();
+    bool upload_symbols();
     void run_120hz_videoout_patch();
 };
 }  // namespace patch_120hz

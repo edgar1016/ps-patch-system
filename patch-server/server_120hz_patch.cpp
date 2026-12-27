@@ -2,6 +2,8 @@
 #include "../shared/memory.h"
 #include "../shared/proc_rw.h"
 #include "../shared/notify.h"
+#include "../shared/evlog.h"
+#include "../shared/app_info.h"
 
 #include <time.h>
 
@@ -126,6 +128,21 @@ static bool data_segment_valid(const dynlib_info& info)
     return info.obj.datasize > 0 && data_start >= map_start && data_end <= map_end && data_end > data_start;
 }
 
+// Title ID of pid for log lines, "?" if unknown.
+static const char* title_of(const int pid, char (&out)[16])
+{
+    app_info_t info = {};
+    if (sceKernelGetAppInfo(pid, &info) == 0 && info.title_id[0])
+    {
+        snprintf(out, sizeof(out), "%.9s", info.title_id);
+    }
+    else
+    {
+        snprintf(out, sizeof(out), "?");
+    }
+    return out;
+}
+
 static uint64_t monotonic_ms()
 {
     struct timespec ts = {};
@@ -161,14 +178,18 @@ void patch_120hz::patch_120hz_context::apply_videoout_hooks()
     }
     if (target_n == 0)
     {
+        char title[16];
         notify(__FUNCSIG__ ": no VideoOut symbols found, skipping");
+        evlog("120hz pid %d %s: no VideoOut symbols found, not hooked", m_pid, title_of(m_pid, title));
         return;
     }
 
     uint8_t* buf = (uint8_t*)malloc(kScanChunk);
     if (!buf)
     {
+        char title[16];
         notify(__FUNCSIG__ ": out of memory");
+        evlog("120hz pid %d %s: out of memory, not hooked", m_pid, title_of(m_pid, title));
         return;
     }
 
@@ -219,12 +240,30 @@ void patch_120hz::patch_120hz_context::apply_videoout_hooks()
     }
     free(buf);
 
+    const unsigned long took_ms = (unsigned long)(monotonic_ms() - t_start);
+    const uint32_t n_open = targets[0].patched;
+    const uint32_t n_regbuf = target_n > 1 ? targets[1].patched : 0;
+    const char* fallback_s = fallback ? " (full scan fallback)" : "";
+    const char* verdict = (n_open || n_regbuf) ? "" : " - NOT HOOKED";
     notify(__FUNCSIG__ ": done in %lu ms%s\n"
            "Open %u RegisterBuffers %u",
-           (unsigned long)(monotonic_ms() - t_start),
-           fallback ? " (full scan fallback)" : "",
-           targets[0].patched,
-           target_n > 1 ? targets[1].patched : 0);
+           took_ms,
+           fallback_s,
+           n_open,
+           n_regbuf);
+    char title[16];
+    title_of(m_pid, title);
+    if (m_vdec2)
+    {
+        evlog("120hz pid %d %s: %lu ms%s, Open %u RegisterBuffers %u, vdec2 Create %u Delete %u%s",
+              m_pid, title, took_ms, fallback_s, n_open, n_regbuf,
+              target_n > 2 ? targets[2].patched : 0, target_n > 3 ? targets[3].patched : 0, verdict);
+    }
+    else
+    {
+        evlog("120hz pid %d %s: %lu ms%s, Open %u RegisterBuffers %u%s",
+              m_pid, title, took_ms, fallback_s, n_open, n_regbuf, verdict);
+    }
 }
 
 void patch_120hz::patch_120hz_context::apply_vdec2_hooks()
@@ -233,7 +272,7 @@ void patch_120hz::patch_120hz_context::apply_vdec2_hooks()
     notify(__FUNCSIG__ ": finalize");
 }
 
-void patch_120hz::patch_120hz_context::upload_symbols()
+bool patch_120hz::patch_120hz_context::upload_symbols()
 {
     codebase = m_videoout->obj.eh_frame;
     uint8_t code_copy[sizeof(shellcode)];
@@ -281,8 +320,10 @@ void patch_120hz::patch_120hz_context::upload_symbols()
     }
     else
     {
+        char title[16];
         printf("failed to upload %d usual_symlist\n", sym_r);
-        return;
+        evlog("120hz pid %d %s: resolving VideoOut symbols failed (%d), not hooked", m_pid, title_of(m_pid, title), sym_r);
+        return false;
     }
     if (m_vdec2)
     {
@@ -314,24 +355,48 @@ void patch_120hz::patch_120hz_context::upload_symbols()
         }
         else
         {
+            char title[16];
             printf("failed to upload %d vdec2_symlist\n", sym_r);
-            return;
+            evlog("120hz pid %d %s: resolving Videodec2 symbols failed (%d), not hooked", m_pid, title_of(m_pid, title), sym_r);
+            return false;
         }
     }
     debugf("codebase: %lx\n", codebase);
-    userland_copyin(m_pid, code_copy, codebase, sizeof(code_copy));
+    const int copy_r = userland_copyin(m_pid, code_copy, codebase, sizeof(code_copy));
+    if (copy_r != 0)
+    {
+        char title[16];
+        evlog("120hz pid %d %s: writing hook code at 0x%lx failed (%d), not hooked", m_pid, title_of(m_pid, title), codebase, copy_r);
+        return false;
+    }
+    return true;
 }
 
 void patch_120hz::patch_120hz_context::run_120hz_videoout_patch()
 {
     const int pid = m_pid;
     const int kMaxProt = (PROT_EXEC | PROT_READ | PROT_WRITE);
-    func_ret(kernel_mprotect(pid, m_videoout->obj.mapbase, m_videoout->obj.mapsize, kMaxProt));
+    char title[16];
+    const int vo_prot = kernel_mprotect(pid, m_videoout->obj.mapbase, m_videoout->obj.mapsize, kMaxProt);
+    if (vo_prot != 0)
+    {
+        // the hook code lives in libSceVideoOut: without exec rights the game would crash on its first call
+        evlog("120hz pid %d %s: mprotect libSceVideoOut failed (%d), not hooked", pid, title_of(pid, title), vo_prot);
+        return;
+    }
     if (m_vdec2)
     {
-        func_ret(kernel_mprotect(pid, m_vdec2->obj.mapbase, m_vdec2->obj.mapsize, kMaxProt));
+        const int vdec_prot = kernel_mprotect(pid, m_vdec2->obj.mapbase, m_vdec2->obj.mapsize, kMaxProt);
+        if (vdec_prot != 0)
+        {
+            evlog("120hz pid %d %s: mprotect libSceVideodec2 failed (%d)", pid, title_of(pid, title), vdec_prot);
+        }
     }
-    upload_symbols();
+    // never point the game at hook code that isn't fully in place
+    if (!upload_symbols())
+    {
+        return;
+    }
     apply_videoout_hooks();
     if (ucc.isUCC_TitleID && m_vdec2)
     {
